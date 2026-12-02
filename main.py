@@ -43,7 +43,9 @@ def compute_route_risk_tier(max_score: float | None, susceptibility_counts: dict
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.db_engine = get_db_engine()
-    app.state.http_client = httpx.AsyncClient(timeout=25.0)
+    app.state.http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(60.0, connect=15.0)
+    )
     yield
     await app.state.http_client.aclose()
     app.state.db_engine.dispose()
@@ -88,20 +90,30 @@ async def risk_point(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"PostGIS terrain lookup failed: {exc}")
 
-    try:
-        ml_result = await predict_landslide_point(app.state.http_client, lat=lat, lon=lon)
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=exc.response.status_code,
-            detail=f"Edge function error: {exc.response.text}",
-        )
-    except httpx.RequestError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Edge function unreachable ({type(exc).__name__}): {repr(exc)}",
-        )
+    ml_result = None
+    for attempt in range(2):
+        try:
+            ml_result = await predict_landslide_point(app.state.http_client, lat=lat, lon=lon)
+            break
+        except httpx.TimeoutException as exc:
+            if attempt == 1:
+                raise HTTPException(
+                    status_code=504,
+                    detail=f"Edge function timed out ({type(exc).__name__})",
+                )
+            await asyncio.sleep(1.5)
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(
+                status_code=exc.response.status_code,
+                detail=f"Edge function error: {exc.response.text}",
+            )
+        except httpx.RequestError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Edge function unreachable ({type(exc).__name__}): {repr(exc)}",
+            )
 
-    pred = ml_result.get("prediction", {})
+    pred = ml_result.get("prediction", {}) if ml_result else {}
     return {
         "lon": lon,
         "lat": lat,
@@ -109,7 +121,7 @@ async def risk_point(
         "hybrid_score": pred.get("hybrid_score"),
         "susceptibility": pred.get("susceptibility"),
         "prediction": pred.get("prediction"),
-        "features": ml_result.get("features"),
+        "features": ml_result.get("features") if ml_result else None,
         "ml_raw": ml_result,
     }
 
