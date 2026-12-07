@@ -3,7 +3,7 @@ import json
 import os
 from collections import Counter
 from contextlib import asynccontextmanager
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from risk_engine import (
     get_corridor_cells,
     get_db_engine,
+    get_radius_cells,
     get_terrain_at_point,
     predict_landslide_point,
 )
@@ -22,13 +23,53 @@ load_dotenv()
 
 
 class CorridorRequest(BaseModel):
-    coordinates: List[Tuple[float, float]] = Field(
-        ..., min_length=2, description="List of [lon, lat] pairs along the route"
+    coordinates: Optional[List[Tuple[float, float]]] = Field(
+        default=None, description="List of [lon, lat] pairs along the route"
     )
-    min_slope: float = Field(default=15.0, ge=0.0, le=90.0)
-    buffer_deg: float = Field(default=0.02, ge=0.0, le=1.0)
-    max_cells: int = Field(default=15, ge=1, le=50)
-    as_geojson: bool = Field(default=False, description="Return a GeoJSON FeatureCollection")
+    center: Optional[Tuple[float, float]] = Field(
+        default=None, description="Optional [lon, lat] center for 0-15 km radial query"
+    )
+    radius_km: float = Field(default=12.0, ge=0.5, le=20.0)
+    min_slope: float = Field(default=2.0, ge=0.0, le=90.0)
+    buffer_deg: float = Field(default=0.025, ge=0.0, le=1.0)
+    max_cells: int = Field(default=60, ge=1, le=150)
+    as_geojson: bool = Field(default=True, description="Return a GeoJSON FeatureCollection")
+
+
+class RadiusRequest(BaseModel):
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lon: float = Field(..., ge=-180.0, le=180.0)
+    radius_km: float = Field(default=12.0, ge=0.5, le=20.0)
+    min_slope: float = Field(default=2.0, ge=0.0, le=90.0)
+    max_cells: int = Field(default=60, ge=1, le=150)
+
+
+def normalize_cell_risk(score: float | None, susceptibility: str | None, slope_mean: float | None) -> tuple[str, float]:
+    """Ensure every GeoJSON feature has a clear High/Moderate/Low level and 0-1 score."""
+    if isinstance(score, (int, float)):
+        s = max(0.0, min(1.0, float(score)))
+        if s >= 0.65:
+            return "High", round(s, 3)
+        if s >= 0.35:
+            return "Moderate", round(s, 3)
+        return "Low", round(s, 3)
+
+    if susceptibility:
+        sus = str(susceptibility).strip().lower()
+        if "high" in sus:
+            return "High", 0.78
+        if "mod" in sus or "med" in sus:
+            return "Moderate", 0.50
+        if "low" in sus:
+            return "Low", 0.20
+
+    # Terrain-slope fallback if Edge Function timed out for a single cell
+    slope = float(slope_mean) if isinstance(slope_mean, (int, float)) else 0.0
+    if slope >= 28.0:
+        return "High", 0.72
+    if slope >= 14.0:
+        return "Moderate", 0.48
+    return "Low", 0.22
 
 
 def compute_route_risk_tier(max_score: float | None, susceptibility_counts: dict) -> str:
@@ -128,25 +169,45 @@ async def risk_point(
 
 @app.post("/risk/corridor")
 async def risk_corridor(payload: CorridorRequest):
-    try:
-        cells = await asyncio.to_thread(
-            get_corridor_cells,
-            app.state.db_engine,
-            payload.coordinates,
-            payload.min_slope,
-            payload.buffer_deg,
+    if not payload.center and (not payload.coordinates or len(payload.coordinates) < 2):
+        raise HTTPException(
+            status_code=422,
+            detail="Provide either 'center' ([lon, lat]) or 'coordinates' (at least 2 [lon, lat] pairs).",
         )
+
+    try:
+        if payload.center:
+            center_lon, center_lat = float(payload.center[0]), float(payload.center[1])
+            cells = await asyncio.to_thread(
+                get_radius_cells,
+                app.state.db_engine,
+                center_lon,
+                center_lat,
+                payload.radius_km,
+                payload.min_slope,
+                payload.max_cells,
+            )
+        else:
+            coords = payload.coordinates or []
+            mid = coords[len(coords) // 2]
+            center_lon, center_lat = float(mid[0]), float(mid[1])
+            cells = await asyncio.to_thread(
+                get_corridor_cells,
+                app.state.db_engine,
+                coords,
+                payload.min_slope,
+                payload.buffer_deg,
+                payload.max_cells,
+            )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"PostGIS corridor query failed: {exc}")
 
     selected = cells[: payload.max_cells]
-    semaphore = asyncio.Semaphore(5)
-    fallback_lon = float(payload.coordinates[0][0])
-    fallback_lat = float(payload.coordinates[0][1])
+    semaphore = asyncio.Semaphore(12)
 
     async def score_cell(cell: dict) -> dict:
-        lon = float(cell["centroid_lon"]) if cell.get("centroid_lon") is not None else fallback_lon
-        lat = float(cell["centroid_lat"]) if cell.get("centroid_lat") is not None else fallback_lat
+        lon = float(cell["centroid_lon"]) if cell.get("centroid_lon") is not None else center_lon
+        lat = float(cell["centroid_lat"]) if cell.get("centroid_lat") is not None else center_lat
         async with semaphore:
             try:
                 ml_res = await predict_landslide_point(app.state.http_client, lat=lat, lon=lon)
@@ -158,17 +219,27 @@ async def risk_corridor(payload: CorridorRequest):
                 cell["features"] = ml_res.get("features")
             except Exception as exc:
                 cell["ml_error"] = str(exc)
+
+        risk_level, norm_score = normalize_cell_risk(
+            cell.get("hybrid_score"),
+            cell.get("susceptibility"),
+            cell.get("slope_mean"),
+        )
+        cell["risk_level"] = risk_level
+        cell["risk_score"] = norm_score
+        if not cell.get("susceptibility"):
+            cell["susceptibility"] = risk_level
         return cell
 
     scored = await asyncio.gather(*(score_cell(c) for c in selected))
     scored.sort(
-        key=lambda c: c["hybrid_score"] if isinstance(c.get("hybrid_score"), (int, float)) else -1.0,
+        key=lambda c: c["risk_score"] if isinstance(c.get("risk_score"), (int, float)) else -1.0,
         reverse=True,
     )
-    scores = [c["hybrid_score"] for c in scored if isinstance(c.get("hybrid_score"), (int, float))]
+    scores = [c["risk_score"] for c in scored if isinstance(c.get("risk_score"), (int, float))]
     max_score = max(scores, default=None)
     susceptibility_counts = dict(
-        Counter(c.get("susceptibility") for c in scored if c.get("susceptibility"))
+        Counter(c.get("risk_level") for c in scored if c.get("risk_level"))
     )
     route_risk_tier = compute_route_risk_tier(max_score, susceptibility_counts)
 
@@ -187,6 +258,8 @@ async def risk_corridor(payload: CorridorRequest):
             )
         return {
             "type": "FeatureCollection",
+            "query_center": [center_lon, center_lat],
+            "radius_km": payload.radius_km,
             "summary": {
                 "total_matching_cells": len(cells),
                 "scored_cells_count": len(scored),
@@ -205,3 +278,15 @@ async def risk_corridor(payload: CorridorRequest):
         "susceptibility_summary": susceptibility_counts,
         "cells": scored,
     }
+
+
+@app.post("/risk/radius")
+async def risk_radius(payload: RadiusRequest):
+    corridor_payload = CorridorRequest(
+        center=(payload.lon, payload.lat),
+        radius_km=payload.radius_km,
+        min_slope=payload.min_slope,
+        max_cells=payload.max_cells,
+        as_geojson=True,
+    )
+    return await risk_corridor(corridor_payload)
