@@ -12,6 +12,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from risk_engine import (
+    check_grid_coverage,
     get_corridor_cells,
     get_db_engine,
     get_radius_cells,
@@ -30,7 +31,7 @@ class CorridorRequest(BaseModel):
         default=None, description="Optional [lon, lat] center for 0-15 km radial query"
     )
     radius_km: float = Field(default=12.0, ge=0.5, le=20.0)
-    min_slope: float = Field(default=2.0, ge=0.0, le=90.0)
+    min_slope: float = Field(default=0.0, ge=0.0, le=90.0)
     buffer_deg: float = Field(default=0.025, ge=0.0, le=1.0)
     max_cells: int = Field(default=60, ge=1, le=150)
     as_geojson: bool = Field(default=True, description="Return a GeoJSON FeatureCollection")
@@ -40,11 +41,13 @@ class RadiusRequest(BaseModel):
     lat: float = Field(..., ge=-90.0, le=90.0)
     lon: float = Field(..., ge=-180.0, le=180.0)
     radius_km: float = Field(default=12.0, ge=0.5, le=20.0)
-    min_slope: float = Field(default=2.0, ge=0.0, le=90.0)
+    min_slope: float = Field(default=0.0, ge=0.0, le=90.0)
     max_cells: int = Field(default=60, ge=1, le=150)
 
 
-def normalize_cell_risk(score: float | None, susceptibility: str | None, slope_mean: float | None) -> tuple[str, float]:
+def normalize_cell_risk(
+    score: float | None, susceptibility: str | None, slope_mean: float | None
+) -> tuple[str, float]:
     """Ensure every GeoJSON feature has a clear High/Moderate/Low level and 0-1 score."""
     if isinstance(score, (int, float)):
         s = max(0.0, min(1.0, float(score)))
@@ -63,7 +66,6 @@ def normalize_cell_risk(score: float | None, susceptibility: str | None, slope_m
         if "low" in sus:
             return "Low", 0.20
 
-    # Terrain-slope fallback if Edge Function timed out for a single cell
     slope = float(slope_mean) if isinstance(slope_mean, (int, float)) else 0.0
     if slope >= 28.0:
         return "High", 0.72
@@ -199,6 +201,13 @@ async def risk_corridor(payload: CorridorRequest):
                 payload.buffer_deg,
                 payload.max_cells,
             )
+        grid_covered = await asyncio.to_thread(
+            check_grid_coverage,
+            app.state.db_engine,
+            center_lon,
+            center_lat,
+            payload.radius_km,
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"PostGIS corridor query failed: {exc}")
 
@@ -260,6 +269,7 @@ async def risk_corridor(payload: CorridorRequest):
             "type": "FeatureCollection",
             "query_center": [center_lon, center_lat],
             "radius_km": payload.radius_km,
+            "grid_covered": grid_covered,
             "summary": {
                 "total_matching_cells": len(cells),
                 "scored_cells_count": len(scored),
@@ -276,6 +286,7 @@ async def risk_corridor(payload: CorridorRequest):
         "max_hybrid_score": max_score,
         "route_risk_tier": route_risk_tier,
         "susceptibility_summary": susceptibility_counts,
+        "grid_covered": grid_covered,
         "cells": scored,
     }
 

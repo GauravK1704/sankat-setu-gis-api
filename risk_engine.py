@@ -1,4 +1,3 @@
-import math
 import os
 from typing import List, Tuple
 import httpx
@@ -19,12 +18,35 @@ def get_terrain_at_point(engine, lon: float, lat: float) -> dict | None:
     return dict(row) if row else None
 
 
+def check_grid_coverage(engine, lon: float, lat: float, radius_km: float = 12.0) -> bool:
+    """Return True if public.terrain_grid has any cells (flat or sloped) within radius_km."""
+    radius_deg = radius_km / 111.32
+    sql = text("""
+        SELECT EXISTS (
+            SELECT 1
+            FROM public.terrain_grid t
+            WHERE extensions.st_intersects(
+                t.geom,
+                extensions.st_buffer(
+                    extensions.st_setsrid(extensions.st_makepoint(:lon, :lat), 4326),
+                    :radius_deg
+                )
+            )
+        ) AS covered;
+    """)
+    with engine.connect() as conn:
+        result = conn.execute(
+            sql, {"lon": lon, "lat": lat, "radius_deg": radius_deg}
+        ).scalar()
+    return bool(result)
+
+
 def get_radius_cells(
     engine,
     lon: float,
     lat: float,
     radius_km: float = 12.0,
-    min_slope: float = 2.0,
+    min_slope: float = 0.0,
     limit: int = 80,
 ) -> list[dict]:
     """Fetch terrain cells within 0-radius_km of (lon, lat), ordered nearest first."""
@@ -70,7 +92,7 @@ def get_radius_cells(
 def get_corridor_cells(
     engine,
     coords: List[Tuple[float, float]],
-    min_slope: float = 2.0,
+    min_slope: float = 0.0,
     buffer_deg: float = 0.025,
     limit: int = 80,
 ) -> list[dict]:
