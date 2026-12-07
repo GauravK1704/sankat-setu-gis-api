@@ -8,7 +8,7 @@ def get_db_engine():
     db_url = os.getenv("SUPABASE_DB_URL")
     if not db_url:
         raise RuntimeError("SUPABASE_DB_URL is not set")
-    return create_engine(db_url, pool_pre_ping=True)
+    return create_engine(db_url, pool_pre_ping=True, pool_size=5, max_overflow=10)
 
 
 def get_terrain_at_point(engine, lon: float, lat: float) -> dict | None:
@@ -19,18 +19,15 @@ def get_terrain_at_point(engine, lon: float, lat: float) -> dict | None:
 
 
 def check_grid_coverage(engine, lon: float, lat: float, radius_km: float = 12.0) -> bool:
-    """Return True if public.terrain_grid has any cells (flat or sloped) within radius_km."""
     radius_deg = radius_km / 111.32
     sql = text("""
         SELECT EXISTS (
             SELECT 1
             FROM public.terrain_grid t
-            WHERE extensions.st_intersects(
+            WHERE extensions.st_dwithin(
                 t.geom,
-                extensions.st_buffer(
-                    extensions.st_setsrid(extensions.st_makepoint(:lon, :lat), 4326),
-                    :radius_deg
-                )
+                extensions.st_setsrid(extensions.st_makepoint(:lon, :lat), 4326),
+                :radius_deg
             )
         ) AS covered;
     """)
@@ -47,9 +44,8 @@ def get_radius_cells(
     lat: float,
     radius_km: float = 12.0,
     min_slope: float = 0.0,
-    limit: int = 80,
+    limit: int = 45,
 ) -> list[dict]:
-    """Fetch terrain cells within 0-radius_km of (lon, lat), ordered nearest first."""
     radius_deg = radius_km / 111.32
     sql = text("""
         SELECT
@@ -62,12 +58,10 @@ def get_radius_cells(
             extensions.st_asgeojson(t.geom) AS geom_geojson
         FROM public.terrain_grid t
         WHERE t.slope_mean >= :min_slope
-          AND extensions.st_intersects(
+          AND extensions.st_dwithin(
               t.geom,
-              extensions.st_buffer(
-                  extensions.st_setsrid(extensions.st_makepoint(:lon, :lat), 4326),
-                  :radius_deg
-              )
+              extensions.st_setsrid(extensions.st_makepoint(:lon, :lat), 4326),
+              :radius_deg
           )
         ORDER BY extensions.st_distance(
             extensions.st_centroid(t.geom),
@@ -94,8 +88,18 @@ def get_corridor_cells(
     coords: List[Tuple[float, float]],
     min_slope: float = 0.0,
     buffer_deg: float = 0.025,
-    limit: int = 80,
+    limit: int = 45,
 ) -> list[dict]:
+    if len(coords) == 1:
+        return get_radius_cells(
+            engine,
+            lon=coords[0][0],
+            lat=coords[0][1],
+            radius_km=max(2.0, buffer_deg * 111.32),
+            min_slope=min_slope,
+            limit=limit,
+        )
+
     wkt_points = ", ".join(f"{lon} {lat}" for lon, lat in coords)
     wkt_line = f"LINESTRING({wkt_points})"
     mid_lon, mid_lat = coords[len(coords) // 2]
@@ -110,12 +114,10 @@ def get_corridor_cells(
             extensions.st_asgeojson(t.geom) AS geom_geojson
         FROM public.terrain_grid t
         WHERE t.slope_mean >= :min_slope
-          AND extensions.st_intersects(
+          AND extensions.st_dwithin(
               t.geom,
-              extensions.st_buffer(
-                  extensions.st_geomfromtext(:wkt_line, 4326),
-                  :buffer_deg
-              )
+              extensions.st_geomfromtext(:wkt_line, 4326),
+              :buffer_deg
           )
         ORDER BY extensions.st_distance(
             extensions.st_centroid(t.geom),

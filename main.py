@@ -1,14 +1,15 @@
 import asyncio
 import json
 import os
+import time
 from collections import Counter
 from contextlib import asynccontextmanager
 from typing import List, Optional, Tuple
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from risk_engine import (
@@ -22,6 +23,11 @@ from risk_engine import (
 
 load_dotenv()
 
+# In-memory TTL cache (10 minutes) for instant repeat taps/searches
+_RESPONSE_CACHE: dict[str, tuple[float, dict]] = {}
+_CACHE_TTL_SECONDS = 600.0
+_CACHE_MAX_ENTRIES = 250
+
 
 class CorridorRequest(BaseModel):
     coordinates: Optional[List[Tuple[float, float]]] = Field(
@@ -30,25 +36,36 @@ class CorridorRequest(BaseModel):
     center: Optional[Tuple[float, float]] = Field(
         default=None, description="Optional [lon, lat] center for 0-15 km radial query"
     )
-    radius_km: float = Field(default=12.0, ge=0.5, le=20.0)
+    radius_km: float = Field(default=12.0, ge=0.5, le=25.0)
     min_slope: float = Field(default=0.0, ge=0.0, le=90.0)
     buffer_deg: float = Field(default=0.025, ge=0.0, le=1.0)
-    max_cells: int = Field(default=60, ge=1, le=150)
+    max_cells: int = Field(default=45, ge=1, le=200)
     as_geojson: bool = Field(default=True, description="Return a GeoJSON FeatureCollection")
 
 
 class RadiusRequest(BaseModel):
     lat: float = Field(..., ge=-90.0, le=90.0)
     lon: float = Field(..., ge=-180.0, le=180.0)
-    radius_km: float = Field(default=12.0, ge=0.5, le=20.0)
+    radius_km: float = Field(default=12.0, ge=0.5, le=25.0)
     min_slope: float = Field(default=0.0, ge=0.0, le=90.0)
-    max_cells: int = Field(default=60, ge=1, le=150)
+    max_cells: int = Field(default=45, ge=1, le=200)
+
+
+def slope_baseline_score(slope_mean: float | None, elev_mean: float | None) -> float:
+    slope = float(slope_mean) if isinstance(slope_mean, (int, float)) else 0.0
+    elev = float(elev_mean) if isinstance(elev_mean, (int, float)) else 0.0
+    slope_factor = min(1.0, max(0.0, slope / 38.0))
+    elev_boost = 0.08 if elev >= 1200.0 else (0.04 if elev >= 600.0 else 0.0)
+    return round(min(0.96, max(0.08, (slope_factor * 0.85) + elev_boost)), 3)
 
 
 def normalize_cell_risk(
-    score: float | None, susceptibility: str | None, slope_mean: float | None
+    score: float | None,
+    susceptibility: str | None,
+    slope_mean: float | None,
+    elev_mean: float | None = None,
+    ml_bias: float = 0.0,
 ) -> tuple[str, float]:
-    """Ensure every GeoJSON feature has a clear High/Moderate/Low level and 0-1 score."""
     if isinstance(score, (int, float)):
         s = max(0.0, min(1.0, float(score)))
         if s >= 0.65:
@@ -66,12 +83,12 @@ def normalize_cell_risk(
         if "low" in sus:
             return "Low", 0.20
 
-    slope = float(slope_mean) if isinstance(slope_mean, (int, float)) else 0.0
-    if slope >= 28.0:
-        return "High", 0.72
-    if slope >= 14.0:
-        return "Moderate", 0.48
-    return "Low", 0.22
+    calibrated = max(0.05, min(0.95, slope_baseline_score(slope_mean, elev_mean) + ml_bias))
+    if calibrated >= 0.65:
+        return "High", round(calibrated, 3)
+    if calibrated >= 0.35:
+        return "Moderate", round(calibrated, 3)
+    return "Low", round(calibrated, 3)
 
 
 def compute_route_risk_tier(max_score: float | None, susceptibility_counts: dict) -> str:
@@ -87,7 +104,7 @@ def compute_route_risk_tier(max_score: float | None, susceptibility_counts: dict
 async def lifespan(app: FastAPI):
     app.state.db_engine = get_db_engine()
     app.state.http_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(60.0, connect=15.0)
+        timeout=httpx.Timeout(8.0, connect=4.0)
     )
     yield
     await app.state.http_client.aclose()
@@ -96,16 +113,23 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Sankat Setu GIS Risk API", lifespan=lifespan)
 
-allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "*")
-allowed_origins = [o.strip() for o in allowed_origins_env.split(",") if o.strip()]
-
+# allow_credentials=False prevents browser CORS rejection with wildcard origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins or ["*"],
-    allow_credentials=True,
+    allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Internal GIS error: {exc}"},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
 
 
 @app.get("/", include_in_schema=False)
@@ -144,7 +168,7 @@ async def risk_point(
                     status_code=504,
                     detail=f"Edge function timed out ({type(exc).__name__})",
                 )
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.0)
         except httpx.HTTPStatusError as exc:
             raise HTTPException(
                 status_code=exc.response.status_code,
@@ -171,15 +195,34 @@ async def risk_point(
 
 @app.post("/risk/corridor")
 async def risk_corridor(payload: CorridorRequest):
-    if not payload.center and (not payload.coordinates or len(payload.coordinates) < 2):
+    if not payload.center and (not payload.coordinates or len(payload.coordinates) == 0):
         raise HTTPException(
             status_code=422,
-            detail="Provide either 'center' ([lon, lat]) or 'coordinates' (at least 2 [lon, lat] pairs).",
+            detail="Provide either 'center' ([lon, lat]) or 'coordinates' ([lon, lat] pairs).",
         )
 
+    is_radial = payload.center is not None or len(payload.coordinates or []) == 1
+    if payload.center:
+        center_lon, center_lat = float(payload.center[0]), float(payload.center[1])
+    elif len(payload.coordinates or []) == 1:
+        center_lon, center_lat = float(payload.coordinates[0][0]), float(payload.coordinates[0][1])
+    else:
+        coords = payload.coordinates or []
+        mid = coords[len(coords) // 2]
+        center_lon, center_lat = float(mid[0]), float(mid[1])
+
+    cache_key = (
+        f"{round(center_lon, 3)}:{round(center_lat, 3)}:"
+        f"{round(payload.radius_km, 1)}:{round(payload.min_slope, 1)}:"
+        f"{payload.max_cells}:{payload.as_geojson}:{is_radial}"
+    )
+    now = time.time()
+    cached = _RESPONSE_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _CACHE_TTL_SECONDS:
+        return cached[1]
+
     try:
-        if payload.center:
-            center_lon, center_lat = float(payload.center[0]), float(payload.center[1])
+        if is_radial:
             cells = await asyncio.to_thread(
                 get_radius_cells,
                 app.state.db_engine,
@@ -189,10 +232,19 @@ async def risk_corridor(payload: CorridorRequest):
                 payload.min_slope,
                 payload.max_cells,
             )
+            # If user passed a high min_slope filter on a flat covered area, fall back to min_slope=0.0
+            if not cells and payload.min_slope > 0.0:
+                cells = await asyncio.to_thread(
+                    get_radius_cells,
+                    app.state.db_engine,
+                    center_lon,
+                    center_lat,
+                    payload.radius_km,
+                    0.0,
+                    payload.max_cells,
+                )
         else:
             coords = payload.coordinates or []
-            mid = coords[len(coords) // 2]
-            center_lon, center_lat = float(mid[0]), float(mid[1])
             cells = await asyncio.to_thread(
                 get_corridor_cells,
                 app.state.db_engine,
@@ -201,7 +253,7 @@ async def risk_corridor(payload: CorridorRequest):
                 payload.buffer_deg,
                 payload.max_cells,
             )
-        grid_covered = await asyncio.to_thread(
+        grid_covered = bool(cells) or await asyncio.to_thread(
             check_grid_coverage,
             app.state.db_engine,
             center_lon,
@@ -212,35 +264,64 @@ async def risk_corridor(payload: CorridorRequest):
         raise HTTPException(status_code=500, detail=f"PostGIS corridor query failed: {exc}")
 
     selected = cells[: payload.max_cells]
-    semaphore = asyncio.Semaphore(12)
 
-    async def score_cell(cell: dict) -> dict:
+    # Sample top 4 steepest cells via Supabase Edge Function with a strict 6.0s total budget
+    ranked_indices = sorted(
+        range(len(selected)),
+        key=lambda idx: float(selected[idx].get("slope_mean") or 0.0),
+        reverse=True,
+    )
+    ml_sample_indices = set(ranked_indices[:4])
+    biases: list[float] = []
+
+    async def score_sampled_cell(idx: int) -> None:
+        cell = selected[idx]
         lon = float(cell["centroid_lon"]) if cell.get("centroid_lon") is not None else center_lon
         lat = float(cell["centroid_lat"]) if cell.get("centroid_lat") is not None else center_lat
-        async with semaphore:
-            try:
-                ml_res = await predict_landslide_point(app.state.http_client, lat=lat, lon=lon)
-                pred = ml_res.get("prediction", {})
-                cell["scored_lon"] = lon
-                cell["scored_lat"] = lat
-                cell["hybrid_score"] = pred.get("hybrid_score")
-                cell["susceptibility"] = pred.get("susceptibility")
-                cell["features"] = ml_res.get("features")
-            except Exception as exc:
-                cell["ml_error"] = str(exc)
+        try:
+            ml_res = await asyncio.wait_for(
+                predict_landslide_point(app.state.http_client, lat=lat, lon=lon),
+                timeout=5.0,
+            )
+            pred = ml_res.get("prediction", {})
+            h_score = pred.get("hybrid_score")
+            cell["scored_lon"] = lon
+            cell["scored_lat"] = lat
+            cell["hybrid_score"] = h_score
+            cell["susceptibility"] = pred.get("susceptibility")
+            cell["features"] = ml_res.get("features")
+            if isinstance(h_score, (int, float)):
+                base = slope_baseline_score(cell.get("slope_mean"), cell.get("elev_mean"))
+                biases.append(float(h_score) - base)
+        except Exception as exc:
+            cell["ml_error"] = str(exc)
 
+    if ml_sample_indices:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(score_sampled_cell(i) for i in ml_sample_indices)),
+                timeout=6.0,
+            )
+        except asyncio.TimeoutError:
+            pass
+
+    avg_bias = (sum(biases) / len(biases)) if biases else 0.0
+
+    scored = []
+    for cell in selected:
         risk_level, norm_score = normalize_cell_risk(
             cell.get("hybrid_score"),
             cell.get("susceptibility"),
             cell.get("slope_mean"),
+            cell.get("elev_mean"),
+            ml_bias=avg_bias,
         )
         cell["risk_level"] = risk_level
         cell["risk_score"] = norm_score
         if not cell.get("susceptibility"):
             cell["susceptibility"] = risk_level
-        return cell
+        scored.append(cell)
 
-    scored = await asyncio.gather(*(score_cell(c) for c in selected))
     scored.sort(
         key=lambda c: c["risk_score"] if isinstance(c.get("risk_score"), (int, float)) else -1.0,
         reverse=True,
@@ -265,7 +346,7 @@ async def risk_corridor(payload: CorridorRequest):
                     "properties": props,
                 }
             )
-        return {
+        response_body = {
             "type": "FeatureCollection",
             "query_center": [center_lon, center_lat],
             "radius_km": payload.radius_km,
@@ -279,16 +360,22 @@ async def risk_corridor(payload: CorridorRequest):
             },
             "features": features,
         }
+    else:
+        response_body = {
+            "total_matching_cells": len(cells),
+            "scored_cells_count": len(scored),
+            "max_hybrid_score": max_score,
+            "route_risk_tier": route_risk_tier,
+            "susceptibility_summary": susceptibility_counts,
+            "grid_covered": grid_covered,
+            "cells": scored,
+        }
 
-    return {
-        "total_matching_cells": len(cells),
-        "scored_cells_count": len(scored),
-        "max_hybrid_score": max_score,
-        "route_risk_tier": route_risk_tier,
-        "susceptibility_summary": susceptibility_counts,
-        "grid_covered": grid_covered,
-        "cells": scored,
-    }
+    if len(_RESPONSE_CACHE) >= _CACHE_MAX_ENTRIES:
+        oldest_key = next(iter(_RESPONSE_CACHE))
+        _RESPONSE_CACHE.pop(oldest_key, None)
+    _RESPONSE_CACHE[cache_key] = (now, response_body)
+    return response_body
 
 
 @app.post("/risk/radius")
